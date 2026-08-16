@@ -358,6 +358,9 @@ async function initDefaultChat() {
   var epSel = el('set-defaultEpSelect');
   var modelSel = el('set-defaultModelSelect');
   var msg = el('set-defaultChatMsg');
+  var reasoningSel = el('set-defaultReasoningSelect');
+  var verbositySel = el('set-defaultVerbositySelect');
+  var controlsMsg = el('set-defaultControlsMsg');
   var _endpoints = [];
 
   // Fill any <select> with the models for a given endpoint id.
@@ -376,12 +379,37 @@ async function initDefaultChat() {
     _fillEndpointSelect(epSel, _endpoints, selectedEndpoint !== undefined ? selectedEndpoint : epSel.value, false);
     refreshModels(selectedModel !== undefined ? selectedModel : modelSel.value);
   }
+  function normalizeReasoningDefault(value) {
+    var v = String(value || 'auto').toLowerCase().replace(/-/g, '_');
+    if (v === 'none') v = 'off';
+    return ['auto', 'off', 'on', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(v) ? v : 'auto';
+  }
+  function normalizeVerbosityDefault(value) {
+    var v = String(value || 'auto').toLowerCase();
+    return ['auto', 'low', 'medium', 'high'].includes(v) ? v : 'auto';
+  }
+  function currentControlDefaults() {
+    return {
+      reasoning_effort: normalizeReasoningDefault(reasoningSel ? reasoningSel.value : ''),
+      verbosity: normalizeVerbosityDefault(verbositySel ? verbositySel.value : ''),
+    };
+  }
+  function publishControlDefaults() {
+    var defaults = currentControlDefaults();
+    try { window.__odysseusModelControlDefaults = defaults; } catch (_) {}
+    if (window.odysseusModelControls && window.odysseusModelControls.setDefaults) {
+      window.odysseusModelControls.setDefaults(defaults);
+    }
+  }
 
   try {
     var res = await fetch('/api/auth/settings', { credentials: 'same-origin' });
     var settings = await res.json();
     if (settings.default_endpoint_id) epSel.value = settings.default_endpoint_id;
     refreshModels(settings.default_model || '');
+    if (reasoningSel) reasoningSel.value = normalizeReasoningDefault(settings.default_reasoning_effort);
+    if (verbositySel) verbositySel.value = normalizeVerbosityDefault(settings.default_verbosity);
+    publishControlDefaults();
   } catch (e) { console.warn('Failed to load default chat settings', e); }
 
   epSel.addEventListener('change', function() { refreshModels(''); saveDefault(); });
@@ -393,13 +421,24 @@ async function initDefaultChat() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           default_endpoint_id: epSel.value,
-          default_model: modelSel.value
+          default_model: modelSel.value,
+          default_reasoning_effort: currentControlDefaults().reasoning_effort,
+          default_verbosity: currentControlDefaults().verbosity
         })
       });
+      publishControlDefaults();
+      if (controlsMsg) {
+        controlsMsg.textContent = 'Saved';
+        controlsMsg.style.color = 'var(--fg)';
+        setTimeout(function() { controlsMsg.textContent = ''; }, 2000);
+      }
       msg.textContent = 'Saved'; msg.style.color = 'var(--fg)';
       setTimeout(function() { msg.textContent = ''; }, 2000);
     } catch (e) { msg.textContent = 'Failed to save'; msg.style.color = 'var(--red)'; }
   }
+
+  if (reasoningSel) reasoningSel.addEventListener('change', saveDefault);
+  if (verbositySel) verbositySel.addEventListener('change', saveDefault);
 
   _registerAiEndpointRefresh(function(endpoints) {
     _endpoints = endpoints;

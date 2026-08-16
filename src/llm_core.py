@@ -193,8 +193,17 @@ def _cache_header_identity(headers) -> str:
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
-def _get_cache_key(url: str, model: str, messages: List[Dict],
-                   temperature: float, max_tokens: int, headers=None) -> str:
+def _get_cache_key(
+    url: str,
+    model: str,
+    messages: List[Dict],
+    temperature: float,
+    max_tokens: int,
+    headers=None,
+    *,
+    reasoning_effort: Optional[str] = None,
+    verbosity: Optional[str] = None,
+) -> str:
     """Generate a cache key partitioned by endpoint and credential identity."""
     hashable_messages = []
     for msg in messages:
@@ -211,6 +220,8 @@ def _get_cache_key(url: str, model: str, messages: List[Dict],
         # digest only prevents responses from one configured account/route
         # being returned under another route with the same URL and model.
         'header_identity': _cache_header_identity(headers),
+        'reasoning_effort': _normalize_reasoning_effort(reasoning_effort),
+        'verbosity': _normalize_verbosity(verbosity),
     }, sort_keys=True)
     return hashlib.sha256(content.encode()).hexdigest()
 
@@ -736,6 +747,7 @@ def _build_ollama_payload(
     stream: bool = False,
     tools: Optional[List[Dict]] = None,
     num_ctx: Optional[int] = None,
+    reasoning_effort: Optional[str] = None,
 ) -> Dict:
     """Build the JSON payload for Ollama's /api/chat endpoint.
 
@@ -764,6 +776,9 @@ def _build_ollama_payload(
         payload["options"] = options
     if tools:
         payload["tools"] = _alias_harmony_tools(tools, model)
+    thinking_enabled = _ollama_think_value(model, reasoning_effort)
+    if thinking_enabled is not None:
+        payload["think"] = thinking_enabled
     return payload
 
 
@@ -1280,6 +1295,8 @@ def _build_chatgpt_responses_payload(
     max_tokens: int,
     *,
     stream: bool = False,
+    reasoning_effort: Optional[str] = None,
+    verbosity: Optional[str] = None,
 ) -> Dict:
     from src.chatgpt_subscription import build_responses_input
 
@@ -1293,6 +1310,12 @@ def _build_chatgpt_responses_payload(
     }
     if not _restricts_temperature(model):
         payload["temperature"] = temperature
+    normalized_effort = _openai_reasoning_effort_value(model, reasoning_effort)
+    if normalized_effort:
+        payload["reasoning"] = {"effort": normalized_effort}
+    normalized_verbosity = _normalize_verbosity(verbosity)
+    if _supports_openai_text_verbosity(model) and normalized_verbosity:
+        payload["text"] = {"verbosity": normalized_verbosity}
     # ChatGPT Subscription Codex API does not support max_output_tokens —
     # passing it returns HTTP 400 "Unsupported parameter: max_output_tokens".
     # Do not include it in the payload.
@@ -1437,9 +1460,9 @@ _MISTRAL_REASONING_EFFORT = os.getenv("ODYSSEUS_MISTRAL_REASONING_EFFORT", "high
 
 # Models that support structured thinking — may output </think> without opening tag
 _THINKING_MODEL_PATTERNS = (
-    "qwen3", "qwq", "deepseek-r1", "deepseek-reasoner", "deepseek-v4",
-    "minimax", "m2-reap", "gemma", "stepfun", "step-3", "step3",
-    "magistral", "mistral-small", "mistral-medium",
+    "qwen3", "qwq", "deepseek-r1", "deepseek-v3.1", "deepseek-reasoner", "deepseek-v4", "minimax",
+    "m2-reap", "gemma", "stepfun", "step-3", "step3",
+    "magistral", "mistral-small", "mistral-medium", "gpt-oss",
 )
 
 def _supports_thinking(model: str) -> bool:
@@ -1479,6 +1502,127 @@ def _normalize_mistral_content(content):
             elif isinstance(inner, str):
                 thinking_parts.append(inner)
     return "".join(text_parts), "".join(thinking_parts)
+
+
+_REASONING_AUTO = {"", "auto", "default"}
+_REASONING_OFF = {"off", "false", "disabled", "disable", "no"}
+_REASONING_NONE = {"none"}
+_REASONING_ON = {"on", "true", "enabled", "enable", "yes"}
+_VERBOSITY_VALUES = {"low", "medium", "high"}
+
+
+def _normalize_reasoning_effort(value: Optional[str]) -> Optional[str]:
+    """Return a normalized reasoning control, or None for provider default."""
+    if value is None:
+        return None
+    effort = str(value).strip().lower().replace("-", "_")
+    if effort in _REASONING_AUTO:
+        return None
+    if effort in _REASONING_NONE:
+        return "none"
+    if effort in _REASONING_OFF:
+        return "off"
+    if effort in _REASONING_ON:
+        return "on"
+    if effort == "x_high":
+        return "xhigh"
+    return effort
+
+
+def _normalize_verbosity(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    verbosity = str(value).strip().lower()
+    if verbosity in {"", "auto", "default"}:
+        return None
+    if verbosity in _VERBOSITY_VALUES:
+        return verbosity
+    return None
+
+
+def _openai_model_id(model: str) -> str:
+    """Return a normalized final model-id component for capability checks."""
+    return str(model or "").strip().lower().rsplit("/", 1)[-1]
+
+
+def _gpt5_minor_version(model: str) -> Optional[int]:
+    """Return the GPT-5 minor version without treating snapshot dates as versions."""
+    match = re.match(r"^gpt[-_]?5(?:\.(\d+))?(?=$|[-_:])", _openai_model_id(model))
+    if not match:
+        return None
+    return int(match.group(1) or 0)
+
+
+def _openai_reasoning_efforts_for_model(model: str) -> set[str]:
+    """Return only reasoning values documented for the selected OpenAI model."""
+    model_id = _openai_model_id(model)
+    version = _gpt5_minor_version(model)
+    if version is not None:
+        if re.match(r"^gpt[-_]?5(?:\.\d+)?-pro(?=$|[-_:])", model_id):
+            return {"high"} if version == 0 else {"medium", "high", "xhigh"}
+        if re.match(r"^gpt[-_]?5(?:\.\d+)?-codex(?=$|[-_:])", model_id):
+            efforts = {"low", "medium", "high"}
+            if version >= 2 or "-codex-max" in model_id:
+                efforts.add("xhigh")
+            return efforts
+        if version == 0:
+            return {"minimal", "low", "medium", "high"}
+        if version == 1:
+            return {"none", "low", "medium", "high"}
+        efforts = {"none", "low", "medium", "high", "xhigh"}
+        if version >= 6:
+            efforts.add("max")
+        return efforts
+    if re.match(r"^(?:o1|o3|o4)(?=$|[-_:])", model_id):
+        return {"low", "medium", "high"}
+    return set()
+
+
+def _openai_reasoning_effort_value(model: str, reasoning_effort: Optional[str]) -> Optional[str]:
+    effort = _normalize_reasoning_effort(reasoning_effort)
+    if effort == "off":
+        effort = "none"
+    allowed = _openai_reasoning_efforts_for_model(model)
+    return effort if effort in allowed else None
+
+
+def _supports_openai_text_verbosity(model: str) -> bool:
+    return _gpt5_minor_version(model) is not None
+
+
+def _uses_ollama_thinking_levels(model: str) -> bool:
+    return "gpt-oss" in str(model or "").lower()
+
+
+def _ollama_think_value(model: str, reasoning_effort: Optional[str]):
+    """Map the shared reasoning control to Ollama's model-specific think value."""
+    if not _supports_thinking(model):
+        return None
+    effort = _normalize_reasoning_effort(reasoning_effort)
+    if effort is None:
+        return None
+    if _uses_ollama_thinking_levels(model):
+        return effort if effort in {"low", "medium", "high"} else None
+    if effort in {"off", "none"}:
+        return False
+    return True
+
+
+def _apply_ollama_openai_compat_think(
+    payload: Dict,
+    url: str,
+    model: str,
+    reasoning_effort: Optional[str],
+) -> None:
+    """Apply Ollama's `think` field only to recognized Ollama /v1 endpoints."""
+    if not _is_ollama_openai_compat_url(url) or not _supports_thinking(model):
+        return
+    think_value = _ollama_think_value(model, reasoning_effort)
+    if think_value is not None:
+        payload["think"] = think_value
+    elif not _uses_ollama_thinking_levels(model):
+        # Preserve the existing tool-safe default for boolean-thinking models.
+        payload["think"] = False
 
 
 def _convert_openai_content_to_anthropic(content):
@@ -1968,7 +2112,8 @@ def normalize_model_id(
 
 def llm_call(url: str, model: str, messages: List[Dict], temperature: float = LLMConfig.DEFAULT_TEMPERATURE,
              max_tokens: int = LLMConfig.DEFAULT_MAX_TOKENS, headers: Optional[Dict] = None,
-             timeout: int = LLMConfig.DEFAULT_TIMEOUT, prompt_type: Optional[str] = None) -> str:
+             timeout: int = LLMConfig.DEFAULT_TIMEOUT, prompt_type: Optional[str] = None,
+             reasoning_effort: Optional[str] = None, verbosity: Optional[str] = None) -> str:
     """Synchronous LLM call with optional prompt type enhancement."""
     h = _provider_headers(_detect_provider(url))
     # Tolerate headers that arrive as a JSON string (some sessions stored them
@@ -1999,7 +2144,14 @@ def llm_call(url: str, model: str, messages: List[Dict], temperature: float = LL
 
     provider = _detect_provider(url)
     cache_key = _get_cache_key(
-        url, model, messages_copy, temperature, max_tokens, headers=headers,
+        url,
+        model,
+        messages_copy,
+        temperature,
+        max_tokens,
+        headers=headers,
+        reasoning_effort=reasoning_effort,
+        verbosity=verbosity,
     )
     cached_response = _get_cached_response(cache_key)
     if cached_response:
@@ -2015,6 +2167,7 @@ def llm_call(url: str, model: str, messages: List[Dict], temperature: float = LL
         payload = _build_ollama_payload(
             model, messages_copy, temperature, max_tokens,
             stream=False, num_ctx=get_context_length(url, model),
+            reasoning_effort=reasoning_effort,
         )
     else:
         target_url = _normalize_openai_chat_url(url)
@@ -2031,6 +2184,7 @@ def llm_call(url: str, model: str, messages: List[Dict], temperature: float = LL
         if max_tokens and max_tokens > 0:
             tok_key = "max_completion_tokens" if _uses_max_completion_tokens(model) else "max_tokens"
             payload[tok_key] = max_tokens
+        _apply_ollama_openai_compat_think(payload, url, model, reasoning_effort)
         _apply_local_generation_stability(payload, target_url, model)
         if provider == "mistral" and _supports_thinking(model):
             payload["reasoning_effort"] = _MISTRAL_REASONING_EFFORT
@@ -2273,6 +2427,8 @@ async def llm_call_async(
     workload: str = "foreground",
     availability_only_transport: bool = False,
     return_model_metadata: bool = False,
+    reasoning_effort: Optional[str] = None,
+    verbosity: Optional[str] = None,
 ) -> str | tuple[str, str]:
     """Asynchronous LLM call using httpx with connection pooling, timeout, retry logic, and performance logging."""
     provider = _detect_provider(url)
@@ -2292,7 +2448,14 @@ async def llm_call_async(
         messages_copy = non_sys
 
     cache_key = _get_cache_key(
-        url, model, messages_copy, temperature, max_tokens, headers=headers,
+        url,
+        model,
+        messages_copy,
+        temperature,
+        max_tokens,
+        headers=headers,
+        reasoning_effort=reasoning_effort,
+        verbosity=verbosity,
     )
     cached_response = _get_cached_response(cache_key)
     if cached_response:
@@ -2316,6 +2479,8 @@ async def llm_call_async(
             headers=headers,
             timeout=timeout,
             workload=workload,
+            reasoning_effort=reasoning_effort,
+            verbosity=verbosity,
         ):
             event_is_error = False
             for line in str(chunk).splitlines():
@@ -2375,6 +2540,7 @@ async def llm_call_async(
         payload = _build_ollama_payload(
             model, messages_copy, temperature, max_tokens,
             stream=False, num_ctx=get_context_length(url, model),
+            reasoning_effort=reasoning_effort,
         )
     else:
         target_url = _normalize_openai_chat_url(url)
@@ -2392,9 +2558,8 @@ async def llm_call_async(
         if max_tokens and max_tokens > 0:
             tok_key = "max_completion_tokens" if _uses_max_completion_tokens(model) else "max_tokens"
             payload[tok_key] = max_tokens
-        # Suppress thinking for qwen3/gemma4 on Ollama /v1 — same as stream_llm.
-        if _is_ollama_openai_compat_url(url) and _supports_thinking(model):
-            payload["think"] = False
+        # Ollama /v1 accepts boolean thinking controls and GPT-OSS effort levels.
+        _apply_ollama_openai_compat_think(payload, url, model, reasoning_effort)
         if provider == "mistral" and _supports_thinking(model):
             payload["reasoning_effort"] = _MISTRAL_REASONING_EFFORT
         _apply_local_cache_affinity(payload, url, session_id)
@@ -2560,7 +2725,8 @@ async def stream_llm(url: str, model: str, messages: List[Dict], temperature: fl
                      max_tokens: int = LLMConfig.DEFAULT_MAX_TOKENS, headers: Optional[Dict] = None,
                      timeout: int = LLMConfig.STREAM_TIMEOUT, prompt_type: Optional[str] = None,
                      tools: Optional[List[Dict]] = None, session_id: Optional[str] = None,
-                     tool_choice_none: bool = False, workload: str = "foreground"):
+                     tool_choice_none: bool = False, workload: str = "foreground",
+                     reasoning_effort: Optional[str] = None, verbosity: Optional[str] = None):
     target_url = _stream_target_url(url)
     async with _local_model_slot(target_url, model, workload):
         async for chunk in _stream_llm_inner(
@@ -2575,6 +2741,8 @@ async def stream_llm(url: str, model: str, messages: List[Dict], temperature: fl
             tools=tools,
             session_id=session_id,
             tool_choice_none=tool_choice_none,
+            reasoning_effort=reasoning_effort,
+            verbosity=verbosity,
         ):
             yield chunk
 
@@ -2583,7 +2751,8 @@ async def _stream_llm_inner(url: str, model: str, messages: List[Dict], temperat
                             max_tokens: int = LLMConfig.DEFAULT_MAX_TOKENS, headers: Optional[Dict] = None,
                             timeout: int = LLMConfig.STREAM_TIMEOUT, prompt_type: Optional[str] = None,
                             tools: Optional[List[Dict]] = None, session_id: Optional[str] = None,
-                            tool_choice_none: bool = False):
+                            tool_choice_none: bool = False,
+                            reasoning_effort: Optional[str] = None, verbosity: Optional[str] = None):
     """Stream LLM responses with improved error handling.
 
     Yields SSE chunks:
@@ -2621,11 +2790,15 @@ async def _stream_llm_inner(url: str, model: str, messages: List[Dict], temperat
         payload = _build_ollama_payload(
             model, messages_copy, temperature, max_tokens,
             stream=True, tools=tools, num_ctx=get_context_length(url, model),
+            reasoning_effort=reasoning_effort,
         )
     elif provider == "chatgpt-subscription":
         target_url = _normalize_chatgpt_subscription_url(url)
         h = _provider_headers(provider, headers)
-        payload = _build_chatgpt_responses_payload(model, messages_copy, temperature, max_tokens, stream=True)
+        payload = _build_chatgpt_responses_payload(
+            model, messages_copy, temperature, max_tokens, stream=True,
+            reasoning_effort=reasoning_effort, verbosity=verbosity,
+        )
     else:
         target_url = _normalize_openai_chat_url(url)
         payload = {
@@ -2651,11 +2824,9 @@ async def _stream_llm_inner(url: str, model: str, messages: List[Dict], temperat
         # (high / medium / low / none); default "high".
         if provider == "mistral" and _supports_thinking(model):
             payload["reasoning_effort"] = _MISTRAL_REASONING_EFFORT
-        # For Ollama's OpenAI-compat /v1 endpoint with thinking models (qwen3,
-        # gemma4, etc.), suppress thinking so tool calls aren't swallowed inside
-        # <think> blocks. Ollama /v1 accepts "think": false as a top-level param.
-        if _is_ollama_openai_compat_url(url) and _supports_thinking(model):
-            payload["think"] = False
+        # Keep the existing tool-safe default for boolean-thinking Ollama models,
+        # while preserving GPT-OSS's required level-based behavior.
+        _apply_ollama_openai_compat_think(payload, url, model, reasoning_effort)
         _apply_local_cache_affinity(payload, url, session_id)
         _apply_local_generation_stability(payload, target_url, model)
         _scrub_openai_chat_tool_reasoning(payload, target_url, model)
