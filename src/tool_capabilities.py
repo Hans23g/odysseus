@@ -623,7 +623,6 @@ class ToolRunSecurityContext:
     run_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     external_untrusted_context_seen: bool = False
     external_sources: list[str] = field(default_factory=list)
-    run_id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
     def observe_messages(self, messages: Iterable[dict]) -> None:
         """Promote any server-labelled untrusted prompt context into the gate."""
