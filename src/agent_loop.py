@@ -1040,6 +1040,16 @@ def _agent_route_tool_mode(
     except Exception as exc:
         logger.debug("endpoint supports_tools lookup failed: %s", exc)
 
+    try:
+        from src.chatgpt_subscription import (
+            is_chatgpt_subscription_base as _is_chatgpt_subscription_base,
+        )
+
+        if _is_chatgpt_subscription_base(endpoint_url or ""):
+            endpoint_supports = True
+    except Exception:
+        pass
+
     model_supports_tools = any(kw in model_lc for kw in (
         "gpt-4", "gpt-5", "gpt-o", "claude", "gemini", "gemma",
         "qwen3", "qwen2.5", "mixtral", "mistral", "llama-3.1", "llama-3.2",
