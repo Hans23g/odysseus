@@ -16,6 +16,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from src.agent_run_policy import parse_agent_run_mode
 from src.tool_capabilities import ToolCapabilities, capabilities_for_action
 
 
@@ -62,6 +63,7 @@ def _binding_payload(
     external_untrusted_context_seen: bool,
     effects: tuple[str, ...],
     result_integrity: str,
+    security_mode: Any = "sandbox",
 ) -> dict[str, Any]:
     return {
         "owner": _normalized_owner(owner),
@@ -78,6 +80,7 @@ def _binding_payload(
         "external_untrusted_context_seen": bool(external_untrusted_context_seen),
         "effects": list(effects),
         "result_integrity": str(result_integrity),
+        "security_mode": parse_agent_run_mode(security_mode).value,
     }
 
 
@@ -99,6 +102,7 @@ class PendingToolApproval:
     digest: str
     created_at: float
     expires_at: float
+    security_mode: str = "sandbox"
 
     def public_payload(self, *, reason: str | None = None) -> dict[str, Any]:
         return {
@@ -151,6 +155,7 @@ class ExactToolApproval:
         tool_name: Any,
         content: Any,
         workspace: Any,
+        security_mode: Any = "sandbox",
     ) -> bool:
         if self._claimed:
             return False
@@ -177,6 +182,7 @@ class ExactToolApproval:
             ),
             effects=effects,
             result_integrity=result_integrity,
+            security_mode=security_mode,
         )
         return _canonical_digest(expected) == self.pending.digest
 
@@ -188,6 +194,7 @@ class ExactToolApproval:
         tool_name: Any,
         content: Any,
         workspace: Any,
+        security_mode: Any = "sandbox",
     ) -> bool:
         with self._lock:
             return self._matches_unlocked(
@@ -196,6 +203,7 @@ class ExactToolApproval:
                 tool_name=tool_name,
                 content=content,
                 workspace=workspace,
+                security_mode=security_mode,
             )
 
     def claim(
@@ -206,6 +214,7 @@ class ExactToolApproval:
         tool_name: Any,
         content: Any,
         workspace: Any,
+        security_mode: Any = "sandbox",
     ) -> bool:
         with self._lock:
             if not self._matches_unlocked(
@@ -214,6 +223,7 @@ class ExactToolApproval:
                 tool_name=tool_name,
                 content=content,
                 workspace=workspace,
+                security_mode=security_mode,
             ):
                 return False
             self._claimed = True
@@ -257,6 +267,7 @@ class ToolApprovalStore:
         document_digest: Any = None,
         external_untrusted_context_seen: bool,
         capabilities: ToolCapabilities,
+        security_mode: Any = "sandbox",
     ) -> PendingToolApproval:
         now = time.time()
         effects = tuple(sorted(effect.value for effect in capabilities.effects))
@@ -274,6 +285,7 @@ class ToolApprovalStore:
             external_untrusted_context_seen=external_untrusted_context_seen,
             effects=effects,
             result_integrity=result_integrity,
+            security_mode=security_mode,
         )
         pending = PendingToolApproval(
             approval_id=secrets.token_urlsafe(32),
@@ -294,6 +306,7 @@ class ToolApprovalStore:
             digest=_canonical_digest(payload),
             created_at=now,
             expires_at=now + self._ttl_seconds,
+            security_mode=payload["security_mode"],
         )
         with self._lock:
             self._purge_expired_locked(now)
