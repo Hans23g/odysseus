@@ -1058,12 +1058,35 @@ function _winPowerShellCmd(task, ps) {
 
 function _winSessionStopTreePs(task) {
   const host = _taskRemoteHost(task);
-  const sd = host ? '$env:TEMP\\odysseus-sessions' : '$env:TEMP\\odysseus-tmux';
+  const sessionDir = host ? 'odysseus-sessions' : 'odysseus-tmux';
   const sid = task.sessionId;
-  const stopTree = `function Stop-Tree([int]$Id) { Get-CimInstance Win32_Process -Filter ('ParentProcessId = ' + $Id) -ErrorAction SilentlyContinue | ForEach-Object { Stop-Tree ([int]$_.ProcessId) }; Stop-Process -Id $Id -Force -ErrorAction SilentlyContinue }`;
-  return host
-    ? `${stopTree}; $p = Get-Content '${sd}\\${sid}.pid' -ErrorAction SilentlyContinue; if ($p -match '^\\d+$') { Stop-Tree ([int]$p) }; Remove-Item '${sd}\\${sid}.*' -Force -ErrorAction SilentlyContinue`
-    : `${stopTree}; $p = Get-Content (Join-Path $env:TEMP 'odysseus-tmux\\${sid}.pid') -ErrorAction SilentlyContinue; if ($p -match '^\\d+$') { Stop-Tree ([int]$p) }; Remove-Item (Join-Path $env:TEMP 'odysseus-tmux\\${sid}.*') -Force -ErrorAction SilentlyContinue`;
+  const pidPath = `(Join-Path $env:TEMP '${sessionDir}\\${sid}.pid')`;
+  const artifactPath = `(Join-Path $env:TEMP '${sessionDir}\\${sid}.*')`;
+  // The LISTENING serve port is the source of truth for "is the model still
+  // up", not the recorded PID. That PID is only a Git Bash wrapper in the
+  // launch chain, never llama-server.exe itself: a native binary started
+  // through the bash runner (or a ~/bin shim that `exec`s it) is reparented
+  // into a separate Win32 subtree, so a tree walk from the wrapper PID can miss
+  // the live GPU process and then wrongly report a clean stop. Kill the port
+  // owner first (that is the real server), fold in the recorded wrapper tree to
+  // clean up logs/children, then verify against the port — never the wrapper
+  // alone. Keep the PID/artifacts while the port stays bound so the UI retries
+  // instead of losing its only handle to the live GPU process.
+  const portMatch = task?.payload?._cmd?.match(/--port[=\s]+(\d+)/);
+  const port = portMatch ? portMatch[1] : '';
+  const addTree = `$targets = [System.Collections.Generic.List[int]]::new(); function Add-Tree([int]$Id) { if ($Id -le 0) { return }; Get-CimInstance Win32_Process -Filter ('ParentProcessId = ' + $Id) -ErrorAction SilentlyContinue | ForEach-Object { Add-Tree ([int]$_.ProcessId) }; if (-not $targets.Contains($Id)) { $targets.Add($Id) } }`;
+  const portOwners = port
+    ? `$port = ${port}; foreach ($o in @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess | Sort-Object -Unique)) { Add-Tree ([int]$o) }; `
+    : `$port = 0; `;
+  const recordedPid = `$p = Get-Content ${pidPath} -ErrorAction SilentlyContinue; if ($p -match '^\\d+$') { Add-Tree ([int]$p) }; `;
+  const portBound = `($port -gt 0 -and @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue).Count -gt 0)`;
+  return `${addTree}; ${portOwners}${recordedPid}`
+    + `if ($targets.Count -eq 0) { if ($port -le 0) { Write-Error 'No serve port or recorded PID to stop'; exit 1 }; if (${portBound}) { Write-Error ('Serve port ' + $port + ' bound but owner unresolved'); exit 1 }; Remove-Item ${artifactPath} -Force -ErrorAction SilentlyContinue; exit 0 }; `
+    + `foreach ($target in @($targets)) { if (Get-Process -Id $target -ErrorAction SilentlyContinue) { & taskkill.exe /PID $target /T /F 2>$null | Out-Null } }; `
+    + `Start-Sleep -Milliseconds 250; `
+    + `if (${portBound}) { Write-Error ('Serve port ' + $port + ' still bound after kill'); exit 1 }; `
+    + `$alive = @($targets | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue }); if ($alive.Count -gt 0) { Write-Error ('Processes still alive: ' + ($alive -join ',')); exit 1 }; `
+    + `Remove-Item ${artifactPath} -Force -ErrorAction SilentlyContinue; exit 0`;
 }
 
 export function _tmuxGracefulKill(task) {
@@ -1078,13 +1101,54 @@ export function _tmuxGracefulKill(task) {
   return `tmux send-keys -t ${task.sessionId} C-c 2>/dev/null; sleep 2; tmux kill-session -t ${task.sessionId} 2>/dev/null`;
 }
 
+async function _stopTaskSession(task) {
+  let commandOk = false;
+  try {
+    const response = await fetch('/api/shell/exec', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command: _tmuxGracefulKill(task) }),
+    });
+    if (!response.ok) return false;
+    const result = await response.json();
+    commandOk = result?.exit_code === undefined || Number(result.exit_code) === 0;
+  } catch (_) {
+    return false;
+  }
+
+  if (!task?.sessionId) return commandOk;
+
+  let probeKnown = false;
+  let stillAlive = false;
+  try {
+    const probe = await fetch('/api/shell/exec', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command: _tmuxCmd(task, `has-session -t ${task.sessionId}`) }),
+    });
+    if (probe.ok) {
+      const result = await probe.json();
+      probeKnown = true;
+      // has-session exits 0 while the session PID/process still exists.
+      stillAlive = Number(result?.exit_code ?? 0) === 0;
+    }
+  } catch (_) { /* fall back to the stop command result */ }
+
+  if (stillAlive) return false;
+  // The Windows helper verifies every captured process before returning 0 and
+  // deliberately keeps the PID file on failure. A missing PID file makes the
+  // follow-up probe look dead, so never let that override a failed helper.
+  if (_isWindows(task) && !commandOk) return false;
+  return probeKnown || commandOk;
+}
+
 // Force-kill escalation: SIGKILL the tmux pane's owning PID and any children,
 // then nuke the session. Use AFTER the graceful kill when the process is
 // still detected — vLLM sometimes ignores SIGINT during model init, and a
 // stuck CUDA context can survive `tmux kill-session` alone.
 export function _tmuxForceKill(task) {
   if (_isWindows(task)) {
-    // Windows graceful path already does Stop-Process -Force, so the same
+    // Windows graceful path already does taskkill /T /F, so the same
     // command serves as the "force" variant.
     return _tmuxGracefulKill(task);
   }
@@ -2875,13 +2939,8 @@ export function _renderRunningTab() {
       if (el._abort) el._abort.abort();
       const badge = el.querySelector('.cookbook-task-status');
       if (badge) { badge.textContent = 'stopping...'; badge.className = 'cookbook-task-status cookbook-task-stopping'; }
-      el.dataset.status = 'stopped';
       _updateTask(task.sessionId, { _userStopped: true });
       const outputText = el.querySelector('.cookbook-output-pre')?.textContent || task.output || '';
-      // Drop the model endpoint so the picker stops listing it.
-      if (task.type === 'serve' && task.payload) {
-        _removeEndpointByUrl(_endpointUrlForTask(task, outputText));
-      }
       const ollamaUnload = _ollamaUnloadCommand(task, outputText);
       if (ollamaUnload) {
         try {
@@ -2892,16 +2951,23 @@ export function _renderRunningTab() {
           });
         } catch {}
       }
-      // Gracefully stop (C-c, then kill the session) so it's fully down...
-      try {
-        await fetch('/api/shell/exec', {
-          method: 'POST', credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ command: _tmuxGracefulKill(task) }),
-        });
-      } catch {}
-      // ...then smoothly fade/slide the card out and auto-remove it — no manual
-      // ⋮ → Remove needed.
+      const stopped = await _stopTaskSession(task);
+      if (!stopped) {
+        const priorStatus = task.status || 'running';
+        el.dataset.status = priorStatus;
+        _updateTask(task.sessionId, { _userStopped: false, status: priorStatus });
+        if (badge) {
+          badge.textContent = _statusLabel(priorStatus, task.type);
+          badge.className = `cookbook-task-status cookbook-task-${priorStatus}`;
+        }
+        uiModule.showToast('Stop failed: process exit was not confirmed. The task was kept so you can retry.', 'error');
+        return;
+      }
+      el.dataset.status = 'stopped';
+      if (task.type === 'serve' && task.payload) {
+        _removeEndpointByUrl(_endpointUrlForTask(task, outputText));
+      }
+      // Only remove the card after the process/session is confirmed gone.
       _animateOutThenRemove(el, task.sessionId);
     });
 
@@ -2912,7 +2978,6 @@ export function _renderRunningTab() {
     // row disappeared from the UI.
     el.querySelector('.cookbook-task-action-kill').addEventListener('click', async () => {
       const outputText = el.querySelector('.cookbook-output-pre')?.textContent || task.output || '';
-      const isLive = task.type === 'serve' && ['running', 'ready', 'loading', 'warming', 'starting'].includes(task.status || '');
       const ollamaUnload = _ollamaUnloadCommand(task, outputText);
       if (ollamaUnload) {
         try {
@@ -2923,37 +2988,9 @@ export function _renderRunningTab() {
           });
         } catch (_) { /* unload best-effort */ }
       }
-      let killOk = true;
-      try {
-        const r = await fetch('/api/shell/exec', {
-          method: 'POST', credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ command: _tmuxGracefulKill(task) }),
-        });
-        if (r.ok) {
-          const out = await r.json();
-          // Don't trust exit_code alone — tmux kill returns 0 even when
-          // there was nothing to kill. Verify the session is actually gone.
-          if (task.sessionId && isLive) {
-            try {
-              const probe = await fetch('/api/shell/exec', {
-                method: 'POST', credentials: 'same-origin',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ command: _tmuxCmd(task, `has-session -t ${task.sessionId}`) }),
-              });
-              if (probe.ok) {
-                const pj = await probe.json();
-                // has-session exits 0 when session STILL exists; non-zero = gone.
-                if ((pj.exit_code || 0) === 0) killOk = false;
-              }
-            } catch (_) { /* probe best-effort; trust kill */ }
-          }
-        } else {
-          killOk = false;
-        }
-      } catch (_) { killOk = false; }
+      const killOk = await _stopTaskSession(task);
       if (!killOk) {
-        try { uiModule.showToast('Kill failed — session may still be running. Check `tmux ls` on the server.', 'error'); } catch (_) {}
+        try { uiModule.showToast('Kill failed: process exit was not confirmed. The task was kept so you can retry.', 'error'); } catch (_) {}
         return;  // leave the row so the user can retry
       }
       if (task.type === 'serve' && task.payload) {
